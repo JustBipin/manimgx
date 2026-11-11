@@ -13,7 +13,7 @@ from PIL import Image
 from typer.testing import CliRunner
 
 import manimgx as m
-from manimgx.audio.sound import CUT, RATE, _ramp
+from manimgx.audio.sound import CUT, RATE, Speech, _ramp
 from manimgx.cli import app, export
 from manimgx.cli.export import inspect
 from manimgx.cli.scenes import Format
@@ -752,3 +752,153 @@ def test_a_window_shows_the_same_updater_frames_as_a_full_render(
     finally:
         sys.modules.pop(source.stem, None)
     _assert_same_frames(_frames(full)[5:15], _frames(window))
+
+
+SOURCE_OF_A_TRIPWIRE = (
+    "import manimgx as m\n"
+    "from pathlib import Path\n"
+    "m.config.pixel_width = m.config.pixel_height = 32\n"
+    "m.config.frame_rate = 10\n"
+    "class Tripwire(m.FadeIn):\n"
+    "    def begin(self):\n"
+    "        Path(__file__).with_name('tripped').write_text('begun')\n"
+    "        super().begin()\n"
+    "class Only(m.Scene):\n"
+    "    def construct(self):\n"
+    "        square = m.Square(side_length=2, fill_opacity=1, fill_color=m.WHITE)\n"
+    "        self.add(square)\n"
+    "        for _ in range(2):\n"  # plays 0 and 1, a second each
+    "            self.play(\n"
+    "                square.animate.shift(1.5 * m.RIGHT), run_time=1, rate_func=m.linear\n"
+    "            )\n"
+    "        self.play(Tripwire(m.Dot(), run_time=1))\n"  # play 2: past the window
+)
+
+
+@pytest.mark.parametrize(
+    ("window", "begun"),
+    [
+        ({"plays": "0-1"}, False),  # the window ends where play 2 begins
+        ({"plays": "1"}, False),
+        ({"from_": 0.0, "to_": 2.0}, False),  # the same window, as a span of time
+        ({"from_": 0.0, "to_": 2.5}, True),  # --to falls inside play 2: it runs
+    ],
+)
+def test_the_play_after_a_window_is_never_begun(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    window: dict[str, object],
+    begun: bool,
+) -> None:
+    """The scene stops at the window's end, not at the next frame it would draw: the
+    play that follows the window is not counted, set up or begun, so the work its
+    animation does in `begin` is never done."""
+    source = tmp_path / "tripwire.py"
+    source.write_text(SOURCE_OF_A_TRIPWIRE, encoding="utf-8")
+    video = tmp_path / "window.mp4"
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    try:
+        export.render(source, output=video, preset="ultrafast", crf=1, **window)  # ty: ignore[invalid-argument-type]
+    finally:
+        sys.modules.pop(source.stem, None)
+    assert (tmp_path / "tripped").exists() is begun
+
+
+SOURCE_OF_A_SPOKEN_TRIPWIRE = (
+    "import numpy as np\n"
+    "import manimgx as m\n"
+    "from pathlib import Path\n"
+    "from manimgx.audio.sound import RATE\n"
+    "m.config.pixel_width = m.config.pixel_height = 32\n"
+    "m.config.frame_rate = 10\n"
+    "def speaker(text):\n"
+    "    Path(__file__).with_name('spoken').write_text(text)\n"
+    "    return m.Speech(np.full(RATE, 0.1, np.float32), text=text, rate=RATE)\n"
+    "class Only(m.Scene):\n"
+    "    voice = staticmethod(speaker)\n"
+    "    def construct(self):\n"
+    "        square = m.Square(side_length=2, fill_opacity=1, fill_color=m.WHITE)\n"
+    "        self.add(square)\n"
+    "        for _ in range(2):\n"  # plays 0 and 1, a second each
+    "            self.play(\n"
+    "                square.animate.shift(1.5 * m.RIGHT), run_time=1, rate_func=m.linear\n"
+    "            )\n"
+    "        self.say('past the window')\n"  # play 2: its voice speaks before it plays
+)
+
+
+def test_speech_after_a_window_is_never_spoken(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`say` asks the voice for its speech before it plays it, which costs a request to
+    the voice's service: the window stops before that, as it stops before the play."""
+    source = tmp_path / "spoken.py"
+    source.write_text(SOURCE_OF_A_SPOKEN_TRIPWIRE, encoding="utf-8")
+    video = tmp_path / "window.mp4"
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    try:
+        export.render(source, output=video, plays="0-1", preset="ultrafast", crf=1)
+    finally:
+        sys.modules.pop(source.stem, None)
+    assert not (tmp_path / "spoken").exists()
+
+
+@pytest.mark.config(pixel_width=16, pixel_height=16, frame_rate=10)
+def test_a_sound_placed_past_a_window_is_still_the_films(tmp_path: Path) -> None:
+    """The window is cut at the play that follows it, not at the line that follows it:
+    what the scene's own Python places between the two is still placed, so a bed ducks
+    under a speech beginning at the window's end exactly as a full render has it.
+
+    This is why `add_sound` is not cut itself: it can be called from an updater, in the
+    middle of the window's own last play.
+    """
+
+    class Ducked(m.Scene):
+        def construct(self) -> None:
+            self.add_sound(_tone(3.0, 440).duck(18))  # the bed, under what speaks
+            self.wait(1)  # the window is [0, 1): frames 0 to 10
+            speech = Speech(np.full(RATE // 2, 0.2, np.float32), text="here", rate=RATE)
+            self.add_sound(speech)  # at the window's end, past its last frame
+            self.wait(1)
+
+    whole = Ducked()
+    whole.render()
+    full = whole.film.soundtrack()
+    assert full is not None
+    made = export.windowed(
+        Ducked, Format(16, 16, 10), tmp_path / "window.mp4", 0, 10, None, "ultrafast", 1
+    )
+    window = made.film.soundtrack()
+    assert window is not None
+    fade = round(CUT * RATE)  # the window's own cut, which the film does not have there
+    assert np.array_equal(window[:-fade], full[: len(window)][:-fade])
+    # the duck eases down over the window's last DUCK_ATTACK seconds, so the bed is
+    # under half its own level by the time the window ends
+    dipped = np.abs(window[-round(0.03 * RATE) - fade : -fade]).max()
+    assert dipped < np.abs(window[: RATE // 2]).max() / 2
+
+
+@pytest.mark.config(pixel_width=16, pixel_height=16, frame_rate=10)
+def test_a_section_begun_past_a_window_is_none_of_its_own(tmp_path: Path) -> None:
+    """A section begins at a frame, and a section begun past the window has none of
+    them: the scene is cut there, as it is at a play."""
+
+    class Sectioned(m.Scene):
+        def construct(self) -> None:
+            self.add(m.Dot())
+            self.wait(1)  # play 0
+            self.wait(1)  # play 1: the window is these two
+            self.next_section("past the window")
+            self.wait(1)  # play 2
+
+    made = export.windowed(
+        Sectioned,
+        Format(16, 16, 10),
+        tmp_path / "window.mp4",
+        0,
+        None,
+        (0, 1),
+        "ultrafast",
+        1,
+    )
+    assert [section.name for section in made.film.sections] == ["unnamed"]

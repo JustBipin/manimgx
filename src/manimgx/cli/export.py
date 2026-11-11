@@ -10,7 +10,7 @@ from fractions import Fraction
 from html import escape
 from importlib.resources import files
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated
+from typing import TYPE_CHECKING, Annotated, Unpack
 from urllib.parse import quote
 
 import typer
@@ -48,8 +48,10 @@ from manimgx.settings import config
 if TYPE_CHECKING:
     import numpy as np
 
-    from manimgx.animation.transform import Transform
+    from manimgx.animation.transform import Transform, TransformOptions
+    from manimgx.audio import Speech, Voice
     from manimgx.drawing.geometry import Path as MotionPath
+    from manimgx.rendering.film import SectionType
 
 
 def render(
@@ -116,11 +118,12 @@ def render(
 
     With --from or --to, writes only that window of time; with --plays, the plays it names,
     both ends included, as the storyboard numbers them. The scene runs from its start, since
-    what the window shows depends on what came before, but stops at the window's end, so
-    nothing after it runs either. It sounds and reads as the whole film does there — a sound still playing at --from
-    is heard from its middle, and the captions are the ones the window shows — but it has no
-    storyboard. Its first section is the one the scene is in at --from, and a section begun
-    inside it begins one of the video too; the sections before the window are not in it."""
+    what the window shows depends on what came before, but stops at the window's end: the
+    first play, wait, say or section past it is never run. It sounds and reads as the whole film does
+    there — a sound still playing at --from is heard from its middle, and the captions are
+    the ones the window shows — but it has no storyboard. Its first section is the one the
+    scene is in at --from, and a section begun inside it begins one of the video too; the
+    sections before the window are not in it."""
     kind = scene(file, name)
     video = output or file.with_name(f"{kind.__name__}.mp4")
     if video.suffix.lower() != ".mp4":
@@ -177,7 +180,11 @@ class WindowFilm(Film):
     scene's picture there. Its sound is the film's own soundtrack, mixed over the whole
     timeline and cut to the window, so overlaps, loops, ducking and the fades of a sound cut
     short are what a full render gives; only the cut itself is new, and it is ramped so that
-    a wave sliced through the middle does not click.
+    a wave sliced through the middle does not click. A play past the window never runs, so
+    a speech it would have said is never placed: a bed under it keeps its level through the
+    `DUCK_ATTACK` seconds the duck would have eased down over, and a play beginning after
+    the window's last frame places neither its sound nor its caption, so up to one frame's
+    time at the window's end can hold less than the film has there.
     """
 
     def __init__(
@@ -243,9 +250,12 @@ def windowed(
     including) `end`, or, with a `span`, the plays it names, both included.
 
     The scene runs from its start, as what a frame in the window shows depends on what came
-    before it, but stops at the window's end: nothing after it runs. Only the window is drawn
-    and encoded; its sound and captions are the whole film's over the window (see
-    `WindowFilm`).
+    before it, but stops at the window's end: at the first play, wait, say or section past
+    it, which is never run, or at the first frame past a window ending inside a play. That
+    end is the window's last frame, so a play beginning after it, though before `end`
+    itself, is one past the window. What the scene's own Python does in between it still
+    does. Only the window is drawn and encoded; its sound and captions are the whole film's
+    over the window (see `WindowFilm`).
 
     Args:
         kind: The scene.
@@ -266,6 +276,26 @@ def windowed(
     fps_exact = clock.rational(look.fps)
     opened = False
     empty = False  # the span's plays all fell between two frames
+
+    def stop(scene: Scene) -> None:
+        """Cut the scene where it calls into the engine again, if the window is over.
+
+        `_boundary` cuts at the first frame past the window, which is as late as a frame
+        request: by then the play that would have drawn it is counted, set up, begun and
+        its sounds placed. Called where the scene hands control back, this cuts one
+        moment earlier, so nothing past the window is run. The play about to begin is
+        `num_plays`, as the scene counts a play as it begins it.
+        """
+        over = (
+            span[1] is not None and scene.num_plays > span[1]
+            if span
+            else end is not None and scene.frame >= end
+        )
+        if over:
+            nonlocal empty
+            # before `_open`, the count is the whole scene's frames, not the window's
+            empty = not opened or not scene.film.frame_count
+            raise Cut
 
     class Windowed(Scene):
         """Run frame by frame, or at once between its own keyframes, through `kind`'s own
@@ -305,6 +335,35 @@ def windowed(
                     nonlocal empty
                     empty = not self.film.frame_count
                     raise Cut
+
+        def play(
+            self, *animations: Animation, **options: "Unpack[TransformOptions]"
+        ) -> None:
+            """Play, unless the window is over: the play is cut before it is counted,
+            set up, begun or sounded. A wait plays too, so it is cut here as well."""
+            stop(self)
+            super().play(*animations, **options)
+
+        def say(
+            self, script: str, *animations: Animation, voice: "Voice | None" = None
+        ) -> "Speech":
+            """Say, unless the window is over: a voice is asked for its speech before
+            the play that says it, and what it costs is paid where it is asked."""
+            stop(self)
+            return super().say(script, *animations, voice=voice)
+
+        def next_section(
+            self,
+            name: str = "unnamed",
+            section_type: "SectionType" = "default.normal",
+            skip_animations: bool = False,
+            *,
+            notes: str = "",
+        ) -> None:
+            """Begin a section, unless the window is over: one begun past its end is
+            none of the window's."""
+            stop(self)
+            super().next_section(name, section_type, skip_animations, notes=notes)
 
         def _pure_tweens(
             self, anim: Animation, alpha: list[float]

@@ -56,16 +56,31 @@ The scene itself runs from its start, since what the window shows depends on wha
 before it: its mobjects, its camera, what `add_fixed_in_frame_mobjects` fixed in the frame
 and every updater's state are what a full render would have there. Only the window's
 frames are drawn and encoded, which is where rendering spends its time, so a window is far
-quicker than the whole video; and the scene stops at `--to`, so nothing after it runs at
-all. What the scene's own Python computes along the way, it still computes: a scene whose
-time goes on its own work, rather than on drawing, saves less.
+quicker than the whole video; and the scene stops at the window's end, at the first
+`play`, `wait`, `say` or section past it, which never runs — or, when `--to` falls inside a
+play, at the first frame past the window. That end is the window's last frame: a play
+that begins after it, though before `--to` itself, is one past the window and never runs.
+What the scene's own Python computes along the way, it still computes, the lines between
+the window's end and that call included: `construct` is your own function, and the scene
+stops it where it calls back into ManimGX to ask for time or for work, and only there —
+`add_sound` and `add_subcaption` take no time, so what they place between the window's end
+and that next play is placed as always. A scene whose time goes on its own work, rather
+than on drawing, saves less.
 
 A window sounds as the film does there. Its soundtrack is the whole film's, cut to the
 window: a sound still playing at `--from` is heard from its middle, as a sound carries on
 over a cut, and between the window's edges what sounds together, loops or ducks does so
-exactly as a full render has it. One still playing at `--to` fades out there, as it would
-at the film's own end. Its subtitles are the captions the window shows, timed from its own
+as a full render has it. One still playing at `--to` fades out there, as it would at the
+film's own end. Its subtitles are the captions the window shows, timed from its own
 start.
+
+What a play past the window would have placed is the exception, since that play never
+runs. The duck has one edge of its own: it eases down over the 0.15 s before what speaks,
+so a bed keeps its level through the window's last moments when the speech it would dip
+under is said by a play past the window. And a play beginning after the window's last
+frame places neither its sound nor its caption, so up to one frame's time at the window's
+end can hold less than a full render has there. A sound `add_sound` places at `--to` is
+none of this: it is placed as always, and a bed still ducks under it.
 
 What a window does not write is the storyboard. Its first section is the one the scene is
 in at `--from`, and a section that begins inside the window begins one of the video too;
